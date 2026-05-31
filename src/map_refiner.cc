@@ -1,3 +1,17 @@
+// ============================================================================
+//  【模块精读 · 离线地图优化 / 回环闭合实现】 src/map_refiner.cc
+// ----------------------------------------------------------------------------
+//  MapRefiner 的实现(接口与流程见 include/map_refiner.h 顶部)。核心三段：
+//   (1) 回环检测：LoopDetection()/LoopDetection(frame,...) + RelativatePoseEstimation
+//       —— 词袋召回候选 → 剔除共视邻居/弱候选 → 共视分组打分 → 里程长度自适应的
+//          距离/得分过滤 → Top≤5 候选做点匹配 → 取最优者做 PnP/RANSAC + 对极校验，
+//          产出 LoopFramePair(相对位姿)。
+//   (2) 全局一致化：PoseGraphRefinement()(把回环对+里程边喂给 PoseGraphOptimization)
+//       与 MergeMap/MergeMappoints/MergeMaplines(合并被回环关联到的重复地图点/线)。
+//   (3) 精修与产出：BuildJunctionDatabase()(为重定位建 junction 库)、
+//       GlobalMapOptimization()(调 GlobalBA 全局精修)、SaveFinalMap/SaveTrajectory。
+//  下方对回环检测的两个 LoopDetection 重载逐段注释(其余函数命名已自解释)。
+// ============================================================================
 #include "map_builder.h"
 
 #include <assert.h>
@@ -63,6 +77,10 @@ void MapRefiner::UpdateCovisibilityGraph(){
 }
 
 int MapRefiner::LoopDetection(){
+  // 【回环检测总入口】顺序遍历所有关键帧：边累加里程长度 odometry_length(供后面
+  // 距离阈值自适应)，边把每帧转词袋(FrameToBow)、生成结构句子(DetectSentences)，
+  // 对该帧查历史库找回环(LoopDetection(frame,...))，最后把该帧加入库(增量式，
+  // 只与「更早」的帧形成回环)。返回找到的回环对数量。
   Eigen::Vector3d last_position, current_position;
   int num_frame = 0;
   _map_mutex.lock();
@@ -93,14 +111,16 @@ int MapRefiner::LoopDetection(){
 }
 
 void MapRefiner::LoopDetection(FramePtr frame, DBoW2::WordIdToFeatures& word_features, DBoW2::BowVector& bow_vector){
+  // 【单帧回环检测】对当前帧逐层筛候选，把误检概率压到最低：
   int frame_id = frame->GetFrameId();
-  // query
+  // ① 词袋召回：从库里取出与当前帧共享视觉单词的候选帧 frame_sharing_words。
   std::map<FramePtr, int> frame_sharing_words;
   _database->Query(bow_vector, frame_sharing_words);
 
   if(frame_sharing_words.empty()) return;
 
-  // filtration
+  // ② 过滤：阈值取 max(最高共享词数*0.5, 8)；并剔除「未来帧、共享词不足、当前帧的
+  //    共视邻居(GetConnectedFrames)」——共视邻居是局部相邻而非回环。
   int max_sharing_words = 0;
   for(const auto& kv : frame_sharing_words){
     max_sharing_words = kv.second > max_sharing_words ? kv.second : max_sharing_words;
@@ -121,7 +141,7 @@ void MapRefiner::LoopDetection(FramePtr frame, DBoW2::WordIdToFeatures& word_fea
 
   if(frame_sharing_words.empty()) return;
 
-  // scoring
+  // ③ 打分：用词袋相似度 Score 给每个候选帧打分。
   std::map<FramePtr, double> frame_scores;
   fsw_it = frame_sharing_words.begin();
   for(; fsw_it != frame_sharing_words.end(); fsw_it++){
@@ -129,7 +149,8 @@ void MapRefiner::LoopDetection(FramePtr frame, DBoW2::WordIdToFeatures& word_fea
     frame_scores[fsw] = _database->Score(_database->_frame_bow_vectors[fsw], bow_vector);
   }
 
-  // grouping
+  // ④ 共视分组：以每个候选为核心，拉其强共视帧(共视点>10)组队，组得分=组内成员分之和，
+  //    组以「组内最高分帧」为代表(deputy)去重 —— 抑制单帧抖动、增强地点级证据。
   std::map<FramePtr, LoopGroupCandidate> group_candidates;
   FramePtr best_deputy;
   double best_group_score = -1; 
@@ -173,7 +194,8 @@ void MapRefiner::LoopDetection(FramePtr frame, DBoW2::WordIdToFeatures& word_fea
 
   if(best_group_score < 0) return;
 
-  // filtration of group by geometric verification
+  // ⑤ 几何先验过滤：回环点应在已走过轨迹附近；阈值 = 里程长度*3%(走得越远容忍越大)，
+  //    剔除离当前位置过远的候选组。
   Eigen::Vector3d current_position = frame->GetPose().block<3, 1>(0, 3);
   Eigen::Vector3d loop_position;
   double loop_distance_thr = odometry_length * 0.03;
@@ -191,7 +213,7 @@ void MapRefiner::LoopDetection(FramePtr frame, DBoW2::WordIdToFeatures& word_fea
   }
 
 
-  // filtration of group by group score
+  // ⑥ 得分过滤：候选过多(>3)时，丢弃组得分低于最高分一半的候选。
   if(group_candidates.size() > 3){
     double group_score_thr = best_group_score * 0.5;
     loop_group_iter = group_candidates.begin();
@@ -204,13 +226,14 @@ void MapRefiner::LoopDetection(FramePtr frame, DBoW2::WordIdToFeatures& word_fea
     }
   }
 
-  // sorting of group
+  // ⑦ 排序：按组得分从高到低。
   std::vector<std::pair<FramePtr, LoopGroupCandidate>> group_vector(group_candidates.begin(), group_candidates.end());
   std::sort(group_vector.begin(), group_vector.end(), [](const auto &a, const auto &b) {
       return a.second.group_score > b.second.group_score;
   });
 
-  // feature matching
+  // ⑧ 精匹配 + 几何验证：对 Top≤5 候选做学习型点匹配，取匹配最多者；匹配数 >50
+  //    才进入 RelativatePoseEstimation(PnP/RANSAC + 对极校验)确认回环并求相对位姿。
   const int GoodCandidateNum = group_vector.size() <= 5 ? group_vector.size() : 5; 
   std::vector<cv::DMatch> best_matches;
   FramePtr best_candidate;

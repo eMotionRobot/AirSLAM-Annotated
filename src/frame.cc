@@ -509,19 +509,42 @@ void Frame::Repropagate(){
   _preinteration->Repropagate();
 }
 
+// ============================================================================
+//  【模块精读 · 结构图 / 句子(sentence) —— 回环检测与重定位的几何基石】
+// ----------------------------------------------------------------------------
+//  AirSLAM 抗长期光照的关键，是在「词袋(外观)」之外，再用「结构」做几何核验。
+//  本段(Frame 内)实现两套互补的结构表征：
+//
+//  (A) 句子(sentence)：把「一条 2D 线」描述成「落在该线上的若干关键点的视觉单词
+//      序列」。直觉：一条边上排布着哪些视觉词、这种组合在光照变化下相对稳定。
+//        · DetectSentences：为每条点数≥2 的线生成一个 sentence(=word 序列)，
+//          并建倒排索引 _sentence_ids_of_word(word → 含该 word 的 sentence 列表)。
+//        · FindSameSentences：拿另一帧的 sentences 来比对，统计能对上≥2 个词的
+//          sentence 数 —— 即「相同的结构句子」的数量，作为结构相似度证据。
+//        · ComputeSentenseSimilarity：更粗的相似度(命中本帧 sentence 的词计数)。
+//
+//  (B) junction 连接图(structure graph)：把 junction 当节点、把线当边，构成一张
+//      图(FindJunctionConnections)。两帧若 junction 及其连接拓扑都吻合，才是
+//      可信的几何匹配(见 map_user.cc 重定位「结构图校验」步)。
+//
+//  这两套结构表征会随关键帧一起 boost 序列化保存(见 frame.h 的 serialize)，
+//  供离线回环(map_refiner.cc)与在线重定位(map_user.cc)复用。
+// ============================================================================
 void Frame::DetectSentences(std::vector<DBoW2::WordId>& word_of_features){
+  // 【生成句子】word_of_features：本帧每个关键点对应的词袋 word id(与 _features 列对齐)。
   assert((int)word_of_features.size() == _features.cols());
   _sentences.clear();
   _sentences.resize(_points_on_lines.size());
   for(int i = 0; i < _points_on_lines.size(); i++){
-    if(_points_on_lines[i].size() < 2) continue;
+    if(_points_on_lines[i].size() < 2) continue;   // 线上点太少，不足以构成「句子」
 
+    // 把第 i 条线上每个支撑点的 word 收集为该线的 sentence；同时登记倒排索引。
     for(auto& kv : _points_on_lines[i]){
       int kpt_idx = kv.first;
       DBoW2::WordId word_id = word_of_features[kpt_idx];
-      if(word_id < UINT_MAX){
-        _sentence_ids_of_word[word_id].push_back(i);
-        _sentences[i].push_back(word_id);
+      if(word_id < UINT_MAX){                       // UINT_MAX 表示该点未落入任何单词
+        _sentence_ids_of_word[word_id].push_back(i);// word → 含此 word 的句子(线)索引
+        _sentences[i].push_back(word_id);           // 第 i 条线的 word 序列
       }
     }
   }
@@ -530,17 +553,20 @@ void Frame::DetectSentences(std::vector<DBoW2::WordId>& word_of_features){
 
 void Frame::FindSameSentences(const std::vector<std::vector<DBoW2::WordId>>& other_sentenses, 
     std::vector<int>& word_num_of_same_sentence){
-  
+  // 【匹配结构句子】对另一帧的每条 sentence：借本帧倒排索引 _sentence_ids_of_word，
+  // 统计它与本帧各句子共享的 word 数；取共享最多的那条句子的命中数 max_word_num。
+  // 命中≥2 个词才算「找到同一句子」，记入 word_num_of_same_sentence。
+  // 输出列表的长度 = 匹配上的句子数(结构一致性证据越多越像同一地点)。
   for(const std::vector<DBoW2::WordId>& other_sentense : other_sentenses){
     if(other_sentense.size() < 2) continue;
 
-    std::map<int, int> sentense_id_to_word_num;
+    std::map<int, int> sentense_id_to_word_num;       // 本帧句子id → 与 other 句子共享的词数
     std::map<DBoW2::WordId, std::vector<int>>::iterator it;
     for(DBoW2::WordId word_id : other_sentense){
       it = _sentence_ids_of_word.find(word_id);
-      if(it == _sentence_ids_of_word.end()) continue;
+      if(it == _sentence_ids_of_word.end()) continue; // 本帧没有这个词
 
-      for(int sentence_id : it->second){
+      for(int sentence_id : it->second){              // 该词出现在本帧哪些句子里
         if(sentense_id_to_word_num.count(sentence_id) > 0){
           sentense_id_to_word_num[sentence_id] += 1;
         }else{
@@ -554,7 +580,7 @@ void Frame::FindSameSentences(const std::vector<std::vector<DBoW2::WordId>>& oth
       max_word_num = std::max(max_word_num, kv.second);
     }
 
-    if(max_word_num >= 2){
+    if(max_word_num >= 2){                            // 至少共享 2 词才认定为同一句子
       word_num_of_same_sentence.push_back(max_word_num);
     }
   }
@@ -579,10 +605,17 @@ const std::vector<std::vector<DBoW2::WordId>>& Frame::GetSentenses(){
 }
 
 void Frame::FindJunctionConnections(){
+  // 【构建 junction 连接图(structure graph)】节点=junction，边=把两个 junction 端点
+  // 连起来的线段。做法：先把所有 junction「打格」到像素网格 junction_map(O(1) 查邻近)，
+  // 再对每条检测到的线，把它的两个端点各自吸附到最近的 junction(窗口 WS=2 内、曼哈顿
+  // 距离最小)，若两端都吸附成功，就在这两个 junction 间连一条无向边。
+  // 产物 _connected_junctions[i] = 与 junction i 相连的 junction 集合 —— 即结构图的邻接表，
+  // 它编码的是「几何拓扑」，对光照/外观变化远比像素描述子稳定，是重定位结构校验的依据。
   _connected_junctions.resize(_junctions.cols());
 
   const int W = _camera->ImageWidth();
   const int H = _camera->ImageHeight();
+  // junction_map[y][x] = 落在该像素处的 junction 索引(-1 表示无)。
   std::vector<std::vector<int>> junction_map(H, std::vector<int>(W, -1));
   for(int i = 0; i < _junctions.cols(); ++i){
     int x = (int)(_junctions(1, i)+0.5);
@@ -590,7 +623,8 @@ void Frame::FindJunctionConnections(){
     junction_map[y][x] = i;
   }
 
-  const int WS = 2; // window size
+  const int WS = 2; // window size：端点吸附到 junction 的搜索半径(像素)
+  // 在 (x,y) 附近 WS 窗口内寻找曼哈顿距离最近的 junction；命中像素重合(d=0)立即返回。
   std::function<int(double, double)> match_junction = [&](double x, double y){
     int junction_id = -1;
     int d_min = 2 * WS + 1;
@@ -616,6 +650,7 @@ void Frame::FindJunctionConnections(){
     return junction_id;
   };
 
+  // 遍历每条线 → 两端点各吸附一个 junction → 在二者间加边(无向)。
   for(const Eigen::Vector4d& line : _lines){
     int junction_id1 = match_junction(line(0), line(1));
     if(junction_id1 < 0) continue;

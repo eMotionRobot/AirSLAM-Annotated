@@ -1,3 +1,18 @@
+// ============================================================================
+//  【模块精读 · 离线地图优化 / 回环闭合】 include/map_refiner.h
+// ----------------------------------------------------------------------------
+//  MapRefiner 是离线 Map Refinement(对应 mr_*.launch)的中枢：加载在线建好的地图，
+//  做回环检测 → 相对位姿估计 → 位姿图优化 → 地图点/线融合 → 全局 BA → 保存。
+//  典型调用顺序(见 demo/map_refinement.cpp)：
+//    LoadMap → LoadVocabulary → UpdateCovisibilityGraph → LoopDetection()
+//    → PoseGraphRefinement() → MergeMap() → BuildJunctionDatabase()
+//    → GlobalMapOptimization() → SaveFinalMap()。
+//  关键数据结构：
+//    · LoopGroupCandidate：一个「候选回环关键帧 + 其共视帧」分组及累加得分；
+//    · LoopFramePair：确认的回环对(query↔loop)及其相对位姿 Rlq/tlq(loop←query)。
+//  设计取舍：把昂贵的回环/全局优化放在离线，让在线 VO 保持高帧率；离线精修后
+//  得到全局一致、可长期(跨光照)复用的地图。各步实现见 src/map_refiner.cc。
+// ============================================================================
 #ifndef MAP_REFINER_H_
 #define MAP_REFINER_H_
 
